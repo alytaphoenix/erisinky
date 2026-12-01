@@ -1,11 +1,12 @@
 //! Does a newcomer's prefill stall the seats that are already decoding?
 //!
-//! The driver runs one `step` per tick, and a tick that admits a seat runs that seat's prefill before the step. If
-//! prefill is long, every live seat waits for the whole of it. This test measures how long a tick takes with and
-//! without an arrival, and reports the ratio.
+//! The driver runs one `step` per tick, and a tick that admits a seat also advances that seat's prefill before the
+//! step. The arrival therefore costs every live seat whatever prefill the tick pays: one whole prompt before windowing,
+//! one window after it. This test measures the ticks around an arrival and reports them next to the steady state.
 //!
-//! It deliberately asserts nothing about the wall clock: timings are printed, and the structural claims (the
-//! arrival is admitted, and every running seat keeps emitting afterwards) are what the test checks.
+//! It deliberately asserts nothing about the wall clock: timings are printed, and the structural claims are what the
+//! test checks — the arrival is admitted, it is spread over several ticks rather than swallowed in one, and every
+//! running seat keeps emitting throughout.
 //!
 //! ```text
 //! INK_MODEL=/path/to/Inkling-2-Mini-Q4_K_M.gguf cargo test --release --test seats_fairness -- --nocapture
@@ -17,12 +18,15 @@ use std::time::{Duration, Instant};
 use inkling::batch::BatchEngine;
 use inkling::engine::Engine;
 use inkling::seat_driver::{SeatDriver, SeatEvent, SeatRequest};
+use inkling::seat_driver::DEFAULT_PREFILL_WINDOW;
 use inkling::seats::{RealSeatEngine, Sampling, SeatBackend, NO_STOP};
 use inkling::tokenizer::Tokenizer;
 
 const GREEDY: Sampling = Sampling { temp: 1.0, top_k: 1, top_p: 1.0, softcap: 0.0 };
 const SEED: u64 = 0x5EED_5EED;
 const CTX: usize = 4096;
+/// A 1000-token prompt needs eight 128-token windows; this is generous headroom, not an expectation.
+const MAX_ARRIVAL_TICKS: usize = 64;
 
 fn model_path() -> Option<String> {
     match std::env::var("INK_MODEL") {
@@ -147,13 +151,27 @@ fn an_arrival_costs_the_live_seats_its_prefill() {
         stop: NO_STOP,
         tag: arrival_tag,
     });
-    let t0 = Instant::now();
-    driver.tick();
-    let arrival_tick = t0.elapsed();
-    let events = drain(&mut driver, &mut emitted);
-    let admitted = events
-        .iter()
-        .any(|ev| matches!(ev, SeatEvent::Admitted { tag, .. } if *tag == arrival_tag));
+    // Windowing means an arrival is no longer free after one tick: the prompt is filled over several, and the seat
+    // becomes live on the tick that finishes it. Tick until it is admitted, timing each tick.
+    let mut prefill_ticks = Vec::new();
+    let mut admitted_on = None;
+    for _ in 0..MAX_ARRIVAL_TICKS {
+        let t0 = Instant::now();
+        driver.tick();
+        prefill_ticks.push(t0.elapsed());
+        let events = drain(&mut driver, &mut emitted);
+        if events
+            .iter()
+            .any(|ev| matches!(ev, SeatEvent::Admitted { tag, .. } if *tag == arrival_tag))
+        {
+            admitted_on = Some(prefill_ticks.len());
+            break;
+        }
+    }
+    let admitted = admitted_on.is_some();
+    let arrival_ticks = prefill_ticks.len();
+    let arrival_tick = prefill_ticks.iter().copied().max().unwrap_or_default();
+    let prefill_total: Duration = prefill_ticks.iter().sum();
 
     // Everyone keeps running afterwards.
     let mut after_steady = Vec::new();
@@ -165,24 +183,116 @@ fn an_arrival_costs_the_live_seats_its_prefill() {
     }
     let after_median = median(after_steady.clone());
 
+    // Every running seat must have kept decoding while the arrival was prefilling: windowing bounds the stall, it
+    // does not suspend the live seats.
     let advanced = (0..RUNNING).all(|t| emitted[&t].len() > before[t as usize]);
     let ratio = arrival_tick.as_secs_f64() / steady_median.as_secs_f64().max(1e-9);
 
     println!(
         "fairness: running_seats={RUNNING} arrival_prompt_tokens={long_len} \
-         steady_median={:.1}ms arrival_tick={:.1}ms ratio={:.1}x after_median={:.1}ms \
-         admitted={admitted} live_tokens_before={before:?} live_tokens_after={:?}",
+         steady_median={:.1}ms arrival_ticks={arrival_ticks} worst_arrival_tick={:.1}ms prefill_total={:.1}ms \
+         worst_over_steady={:.1}x after_median={:.1}ms admitted_on={admitted_on:?} \
+         live_tokens_before={before:?} live_tokens_after={:?}",
         steady_median.as_secs_f64() * 1e3,
         arrival_tick.as_secs_f64() * 1e3,
+        prefill_total.as_secs_f64() * 1e3,
         ratio,
         after_median.as_secs_f64() * 1e3,
         (0..RUNNING).map(|t| emitted[&t].len()).collect::<Vec<_>>(),
     );
 
-    assert!(admitted, "the arrival was never admitted; the measurement describes nothing");
+    assert!(admitted, "the arrival was never admitted within {MAX_ARRIVAL_TICKS} ticks; the measurement describes nothing");
+    // The point of windowing: the prefill is spread over several ticks, so no single tick carries the whole prompt.
+    let windows = long_len.div_ceil(DEFAULT_PREFILL_WINDOW);
+    assert!(
+        arrival_ticks >= 2 && arrival_ticks <= windows + 2,
+        "a {long_len}-token prompt should be prefilled over about {windows} ticks at a {DEFAULT_PREFILL_WINDOW}-token window, took {arrival_ticks}"
+    );
     assert!(
         advanced,
         "the running seats stopped emitting after the arrival: before={before:?} after={:?}",
         (0..RUNNING).map(|t| emitted[&t].len()).collect::<Vec<_>>()
     );
+}
+
+/// Windowing trades one number for another: a smaller window makes each tick cheaper for the live seats but takes more
+/// ticks (and wastes more dispatch overhead), a larger one does the reverse. This profiles the trade so the default is
+/// a measured choice rather than a guess. Assertions stay structural; the table is the deliverable.
+#[test]
+fn the_prefill_window_trades_tick_latency_against_total_cost() {
+    let Some(path) = skip_line() else { return };
+
+    const CAPACITY: usize = 4;
+    const SEEDS: u64 = 3;
+    const MAX_NEW: usize = 100;
+
+    let eng = Engine::load(&path, CTX);
+    let tk = Tokenizer::load(&eng.g);
+    let short = [
+        "The capital of France in one word is",
+        "Roses are red and violets are blue",
+        "In a distant galaxy a small probe drifted",
+    ];
+    let body = "The survey vessel logged the shoal, the bearing, and the tide on every watch, because the chart \
+                disagreed with the sounder and the captain trusted neither without the other. ";
+    let mut long_text = String::new();
+    while tk.encode(&long_text, true).len() < 1000 {
+        long_text.push_str(body);
+    }
+    let long_prompt = tk.encode(&long_text, true);
+
+    println!("window | ticks | worst_tick | prefill_total | per_token");
+    for window in [64usize, 128, 256] {
+        let batch = new_engine(&eng, CAPACITY, 64, 64);
+        let backend = SeatBackend::new(RealSeatEngine::new(batch), CAPACITY, SEED);
+        let mut driver = SeatDriver::new(backend).with_prefill_window(window);
+        let mut emitted: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+
+        for (i, text) in short.iter().enumerate() {
+            driver.submit(SeatRequest {
+                prompt: tk.encode(text, true),
+                max_new: MAX_NEW,
+                sampling: GREEDY,
+                stop: NO_STOP,
+                tag: i as u64,
+            });
+        }
+        for _ in 0..6 {
+            driver.tick();
+            drain(&mut driver, &mut emitted);
+        }
+
+        driver.submit(SeatRequest {
+            prompt: long_prompt.clone(),
+            max_new: 8,
+            sampling: GREEDY,
+            stop: NO_STOP,
+            tag: SEEDS,
+        });
+        let mut ticks = Vec::new();
+        let mut admitted = false;
+        for _ in 0..MAX_ARRIVAL_TICKS {
+            let t0 = Instant::now();
+            driver.tick();
+            ticks.push(t0.elapsed());
+            if drain(&mut driver, &mut emitted)
+                .iter()
+                .any(|ev| matches!(ev, SeatEvent::Admitted { tag, .. } if *tag == SEEDS))
+            {
+                admitted = true;
+                break;
+            }
+        }
+
+        let worst = ticks.iter().copied().max().unwrap_or_default();
+        let total: Duration = ticks.iter().sum();
+        let per_token = total.as_secs_f64() * 1e3 / long_prompt.len() as f64;
+        println!(
+            "{window:>6} | {:>5} | {:>10.1}ms | {:>13.1}ms | {per_token:.2} ms/tok",
+            ticks.len(),
+            worst.as_secs_f64() * 1e3,
+            total.as_secs_f64() * 1e3
+        );
+        assert!(admitted, "a {window}-token window never admitted the arrival");
+    }
 }

@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use crate::batch::{BatchEngine, PagedKvPool, SeqSlot, KV_BLK, SWA_RING_BLKS};
+use crate::engine::EXT;
 
 /// Handle for one admitted seat. Plain data: the backing engine decides what it means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +155,22 @@ pub trait SeatEngine {
             })
             .collect()
     }
+    /// Begin (or continue) a seat's prefill, doing at most `budget` tokens of work.
+    ///
+    /// `None` means the prompt is only partly in KV and the caller should tick again; `Some(Opened)` means the seat is
+    /// ready to step; `Some(CannotHold | OverContext)` is a terminal refusal. The default keeps every implementor
+    /// whole-prompt: it admits atomically, which is what a backend without incremental prefill can honestly offer.
+    fn open_chunk(&mut self, id: SeatId, prompt: &[u32], max_new: usize, budget: usize) -> Option<Admission> {
+        let _ = budget;
+        if !self.prompt_fits(prompt.len()) {
+            return Some(Admission::CannotHold);
+        }
+        match self.admit(id, prompt, max_new, seat_seed(0, id)) {
+            Some(cs_slot) => Some(Admission::Opened(cs_slot)),
+            None => Some(Admission::CannotHold),
+        }
+    }
+
     /// One decode step over the live seats, in `live` order; returns logits per seat in the same order.
     fn step_logits(&mut self, live: &mut [SeatId]) -> Vec<Vec<f32>>;
     /// Return a seat's CS slot and KV pages.
@@ -171,11 +188,19 @@ pub struct RealSeatEngine<'a> {
     slots: BTreeMap<u32, SeqSlot>,
     /// Last token each seat fed into a decode step (the prefill prediction for a freshly admitted seat).
     last: BTreeMap<u32, u32>,
+    /// Seats whose prompt is only partly in KV: the slot exists, the prefill is spread over several ticks.
+    opening: BTreeMap<u32, Opening>,
+}
+
+/// A seat mid-prefill: its slot holds the windows that landed so far, `slot.pos` is where the next one starts.
+struct Opening {
+    prompt: Vec<u32>,
+    slot: SeqSlot,
 }
 
 impl<'a> RealSeatEngine<'a> {
     pub fn new(batch: BatchEngine<'a>) -> Self {
-        Self { batch, slots: BTreeMap::new(), last: BTreeMap::new() }
+        Self { batch, slots: BTreeMap::new(), last: BTreeMap::new(), opening: BTreeMap::new() }
     }
 
     pub fn batch(&self) -> &BatchEngine<'a> {
@@ -308,6 +333,46 @@ impl<'a> SeatEngine for RealSeatEngine<'a> {
         out
     }
 
+    /// Prefill a seat's prompt a window at a time, so one arrival costs the live seats a window instead of a
+    /// whole prompt.
+    ///
+    /// A prompt that fits the SWA ring (`EXT`) is filled by `BatchEngine::prefill_window`, which continues from the
+    /// slot's own position; a longer prompt cannot be windowed without wrapping the ring between windows, so it takes
+    /// the one-shot path and pays its full prefill inside a single tick. The pending slot is remembered between
+    /// ticks, and it counts against `max_batch` from the moment it exists.
+    fn open_chunk(&mut self, id: SeatId, prompt: &[u32], max_new: usize, budget: usize) -> Option<Admission> {
+        if self.slots.contains_key(&id.0) {
+            return Some(Admission::CannotHold);
+        }
+        if prompt.is_empty() || prompt.len() >= self.batch.max_ctx {
+            return Some(Admission::OverContext);
+        }
+        if prompt.len() > EXT {
+            return match self.admit(id, prompt, max_new, 0) {
+                Some(cs_slot) => Some(Admission::Opened(cs_slot)),
+                None => Some(Admission::CannotHold),
+            };
+        }
+        if !self.opening.contains_key(&id.0) {
+            // One CS slot per sequence: a seat mid-prefill already holds one.
+            if self.slots.len() + self.opening.len() >= self.batch.max_batch || !self.prompt_fits(prompt.len()) {
+                return Some(Admission::CannotHold);
+            }
+            let slot = self.batch.open_slot(id.0 as usize, max_new);
+            self.opening.insert(id.0, Opening { prompt: prompt.to_vec(), slot });
+        }
+        let mut opening = self.opening.remove(&id.0).expect("inserted above or carried over from an earlier tick");
+        let done = self.batch.prefill_window(&mut opening.slot, &opening.prompt, budget, None);
+        if !done {
+            self.opening.insert(id.0, opening);
+            return None;
+        }
+        let cs_slot = opening.slot.cs_slot;
+        self.last.insert(id.0, opening.slot.next_tok);
+        self.slots.insert(id.0, opening.slot);
+        Some(Admission::Opened(cs_slot))
+    }
+
     fn step_logits(&mut self, live: &mut [SeatId]) -> Vec<Vec<f32>> {
         let mut positions = Vec::with_capacity(live.len());
         let mut seqs = Vec::with_capacity(live.len());
@@ -334,6 +399,7 @@ impl<'a> SeatEngine for RealSeatEngine<'a> {
 
     /// Frees the seat's KV pages and CS slot exactly once; a second retire is a no-op.
     fn retire(&mut self, id: SeatId) {
+        self.opening.remove(&id.0);
         if let Some(mut slot) = self.slots.remove(&id.0) {
             slot.free_pages(&mut self.batch.pool);
             self.batch.free_cs(slot.cs_slot);
@@ -513,6 +579,49 @@ impl<E: SeatEngine> SeatBackend<E> {
         out
     }
 
+    /// Begins or continues one seat's prefill, doing at most `budget` tokens of engine work.
+    ///
+    /// Applies the same pre-checks `open_with` applies (capacity, `prompt_fits`, the seat's decode pages) before the
+    /// engine sees the prompt, and registers the `SeatRun` on the tick that finishes the prefill, so a seat is live
+    /// exactly when its prompt is fully in KV. `None` = still prefilling.
+    pub fn open_chunk(&mut self, id: SeatId, prompt: &[u32], max_new: usize, budget: usize) -> Option<Admission> {
+        let key = id.0 as usize;
+        let already = self.seats.contains_key(&key);
+        if !already {
+            if self.seats.len() >= self.capacity || !self.engine.prompt_fits(prompt.len()) {
+                return Some(Admission::CannotHold);
+            }
+            let (need_swa, need_full) = self.engine.seat_page_cost(max_new);
+            let (free_swa, free_full, _budget_bytes) = self.engine.free_pages();
+            if need_swa > free_swa || need_full > free_full {
+                return Some(Admission::CannotHold);
+            }
+        }
+        let admission = self.engine.open_chunk(id, prompt, max_new, budget)?;
+        let Admission::Opened(cs_slot) = admission else {
+            return Some(admission);
+        };
+        if !already {
+            let seed = seat_seed(self.seed, id);
+            let sampler =
+                crate::sampler::Sampler::new(DEFAULT_SAMPLING.temp, DEFAULT_SAMPLING.top_k, DEFAULT_SAMPLING.top_p, DEFAULT_SAMPLING.softcap, seed);
+            self.seats.insert(
+                key,
+                SeatRun {
+                    id,
+                    max_new,
+                    produced: Vec::with_capacity(max_new.min(64)),
+                    finished: false,
+                    stop: NO_STOP,
+                    sampler,
+                    cs_slot,
+                },
+            );
+        }
+        Some(Admission::Opened(cs_slot))
+    }
+
+    /// Admits a whole wave in ONE engine call
     /// Applies a request's own sampling and stop token to a seat admitted by `open_wave`.
     ///
     /// The wave port is deliberately payload-free (one packed prefill cares only about ids, prompts and budgets),

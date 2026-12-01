@@ -41,6 +41,16 @@ pub enum SeatEvent {
     Refused { tag: u64, reason: RefusalReason },
 }
 
+/// A request that holds a seat but is still prefilling: it becomes live when its prompt is fully in KV.
+struct Opening {
+    id: SeatId,
+    tag: u64,
+    prompt: Vec<u32>,
+    max_new: usize,
+    sampling: Sampling,
+    stop: u32,
+}
+
 /// Queue + serving loop over one `SeatBackend`.
 pub struct SeatDriver<E: SeatEngine> {
     backend: SeatBackend<E>,
@@ -55,7 +65,17 @@ pub struct SeatDriver<E: SeatEngine> {
     decode: Duration,
     /// Tokens emitted by this driver so far, across every seat.
     emitted: u64,
+    /// Most prompt tokens one tick may prefill for a single seat.
+    prefill_window: usize,
+    /// Requests that hold a seat and are still prefilling, in submission order.
+    opening: Vec<Opening>,
 }
+
+/// Default prefill window: one tick pays for at most this many prompt tokens.
+///
+/// At ~616 tok/s measured on an M4 Pro a 128-token window is ~200 ms of prefill, which is the same order as a
+/// four-seat decode step (~84 ms) instead of the ~1.7 s a 1000-token prompt costs in one tick.
+pub const DEFAULT_PREFILL_WINDOW: usize = 128;
 
 impl<E: SeatEngine> SeatDriver<E> {
     pub fn new(backend: SeatBackend<E>) -> Self {
@@ -70,7 +90,15 @@ impl<E: SeatEngine> SeatDriver<E> {
             prefill: Duration::ZERO,
             decode: Duration::ZERO,
             emitted: 0,
+            prefill_window: DEFAULT_PREFILL_WINDOW,
+            opening: Vec::new(),
         }
+    }
+
+    /// Sets how many prompt tokens one tick may prefill for a single seat.
+    pub fn with_prefill_window(mut self, tokens: usize) -> Self {
+        self.prefill_window = tokens.max(1);
+        self
     }
 
     /// Queues a request. Admission happens on the next `tick`, in queue order.
@@ -84,59 +112,51 @@ impl<E: SeatEngine> SeatDriver<E> {
     pub fn tick(&mut self) -> usize {
         let mut out: Vec<SeatEvent> = Vec::new();
 
-        // 1. Admission, in queue order, as ONE wave per free-seat budget. A full arena leaves the queue alone
-        //    (backpressure, nothing is lost); a request the engine cannot hold is reported and dropped, never
-        //    retried. When a wave member is refused, the seats it did not take are offered to the next queued
-        //    requests in a further wave, so a refusal never stalls the queue behind it — the same progress the
-        //    old per-seat admit loop made.
         let admit_start = Instant::now();
-        loop {
-            let live_before = self.backend.seats().count();
-            let free = self.capacity.saturating_sub(live_before);
-            if free == 0 || self.queue.is_empty() {
-                break;
-            }
-            let wave_len = free.min(self.queue.len());
-            let requests: Vec<SeatRequest> = self.queue.drain(..wave_len).collect();
-            // Ids are handed out positionally over the wave, exactly as the per-seat loop did; the wave is sent
-            // through as one call, and only the `Opened` entries actually become live seats.
-            let ids: Vec<SeatId> = (0..wave_len).map(|i| SeatId(self.next_id + i as u32)).collect();
-            self.next_id += wave_len as u32;
-            let wave: Vec<(SeatId, &[u32], usize)> = ids
-                .iter()
-                .copied()
-                .zip(requests.iter())
-                .map(|(id, req)| (id, req.prompt.as_slice(), req.max_new))
-                .collect();
-            let admissions = self.backend.open_wave(&wave);
-            drop(wave);
+        // 1a. Start prefilling queued requests, up to the free-seat budget. Nothing becomes live here: a request
+        //     holds a seat from the moment it starts prefilling, and is admitted on the tick that finishes it.
+        while self.opening.len() + self.backend.seats().count() < self.capacity && !self.queue.is_empty() {
+            let req = self.queue.pop_front().expect("queue is not empty");
+            let id = SeatId(self.next_id);
+            self.next_id += 1;
+            self.opening.push(Opening {
+                id,
+                tag: req.tag,
+                prompt: req.prompt,
+                max_new: req.max_new,
+                sampling: req.sampling,
+                stop: req.stop,
+            });
+        }
 
-            let mut admitted = 0usize;
-            let mut refused = 0usize;
-            for ((id, req), admission) in ids.into_iter().zip(requests.iter()).zip(admissions) {
-                match admission {
-                    Admission::Opened(_) => {
-                        self.backend.retune(id, req.sampling, req.stop);
-                        self.tags.insert(id.0, req.tag);
-                        out.push(SeatEvent::Admitted { id, tag: req.tag });
-                        admitted += 1;
-                    }
-                    Admission::CannotHold | Admission::OverContext => {
-                        refused += 1;
-                        // Report the live count as the sequential loop would have seen it: seats admitted
-                        // earlier in this tick count, later ones do not.
-                        let live = live_before + admitted;
-                        let reason = if live >= self.capacity {
-                            RefusalReason::AtCapacity { live, capacity: self.capacity }
-                        } else {
-                            RefusalReason::CannotHold { live }
-                        };
-                        out.push(SeatEvent::Refused { tag: req.tag, reason });
-                    }
+        // 1b. Advance each opening by at most one window of prefill. A tick therefore never waits for a whole long
+        //     prompt: it waits for one window, and the live seats still step in this same tick. A backend without
+        //     incremental prefill answers on the first call, so it keeps its old whole-prompt timing exactly.
+        let mut i = 0;
+        while i < self.opening.len() {
+            let (id, admission) = {
+                let o = &self.opening[i];
+                (o.id, self.backend.open_chunk(o.id, &o.prompt, o.max_new, self.prefill_window))
+            };
+            match admission {
+                None => i += 1,
+                Some(Admission::Opened(_)) => {
+                    let opened = self.opening.remove(i);
+                    self.backend.retune(id, opened.sampling, opened.stop);
+                    self.tags.insert(id.0, opened.tag);
+                    out.push(SeatEvent::Admitted { id, tag: opened.tag });
                 }
-            }
-            if refused == 0 {
-                break;
+                Some(Admission::CannotHold | Admission::OverContext) => {
+                    let refused = self.opening.remove(i);
+                    // Live count as the sequential loop would have seen it: a request still prefilling is not live.
+                    let live = self.backend.seats().count();
+                    let reason = if live >= self.capacity {
+                        RefusalReason::AtCapacity { live, capacity: self.capacity }
+                    } else {
+                        RefusalReason::CannotHold { live }
+                    };
+                    out.push(SeatEvent::Refused { tag: refused.tag, reason });
+                }
             }
         }
         self.prefill += admit_start.elapsed();
@@ -174,7 +194,7 @@ impl<E: SeatEngine> SeatDriver<E> {
     /// Ticks until nothing is live and nothing is queued (or `max_turns` is spent), then returns the events.
     pub fn run_until_quiet(&mut self, max_turns: usize) -> Vec<SeatEvent> {
         for _ in 0..max_turns {
-            if self.queue.is_empty() && self.backend.seats().count() == 0 {
+            if self.queue.is_empty() && self.opening.is_empty() && self.backend.seats().count() == 0 {
                 break;
             }
             self.tick();
@@ -185,6 +205,11 @@ impl<E: SeatEngine> SeatDriver<E> {
     /// Takes the events produced so far.
     pub fn drain_events(&mut self) -> Vec<SeatEvent> {
         std::mem::take(&mut self.events)
+    }
+
+    /// Requests that hold a seat and are still prefilling.
+    pub fn opening(&self) -> usize {
+        self.opening.len()
     }
 
     /// Seats currently held by the backend.
@@ -299,6 +324,8 @@ mod tests {
         /// How many `admit_wave` calls reached the engine, and how many seats each carried.
         waves: usize,
         wave_sizes: Vec<usize>,
+        /// Tokens the engine was asked to prefill, one entry per `open_chunk` call: the driver's window shows up here.
+        prefill_tokens: Vec<usize>,
     }
 
     /// Scripted `SeatEngine`: the token a seat produces is a pure function of its own id and how many steps IT has
@@ -312,11 +339,13 @@ mod tests {
         max_prompt: usize,
         log: Rc<RefCell<Log>>,
         taken: BTreeMap<u32, usize>,
+        /// Tokens already prefilled per seat that is mid-prefill.
+        prefilled: BTreeMap<u32, usize>,
     }
 
     impl ScriptedEngine {
         fn new(vocab: usize, log: Rc<RefCell<Log>>) -> Self {
-            Self { vocab, page_cost: (1, 1), max_prompt: usize::MAX, log, taken: BTreeMap::new() }
+            Self { vocab, page_cost: (1, 1), max_prompt: usize::MAX, log, taken: BTreeMap::new(), prefilled: BTreeMap::new() }
         }
 
         fn with_max_prompt(mut self, max_prompt: usize) -> Self {
@@ -373,6 +402,22 @@ mod tests {
                     }
                 })
                 .collect()
+        }
+
+        /// Prefills `budget` tokens at a time, recording each call so a test can see the window the driver used.
+        fn open_chunk(&mut self, id: SeatId, prompt: &[u32], max_new: usize, budget: usize) -> Option<Admission> {
+            let done = self.prefilled.entry(id.0).or_insert(0);
+            let n = (prompt.len() - *done).min(budget.max(1));
+            *done += n;
+            self.log.borrow_mut().prefill_tokens.push(n);
+            if *done < prompt.len() {
+                return None;
+            }
+            self.prefilled.remove(&id.0);
+            match self.admit(id, prompt, max_new, 0) {
+                Some(cs_slot) => Some(Admission::Opened(cs_slot)),
+                None => Some(Admission::CannotHold),
+            }
         }
 
         fn step_logits(&mut self, live: &mut [SeatId]) -> Vec<Vec<f32>> {
@@ -557,6 +602,62 @@ mod tests {
     }
 
     #[test]
+    /// An arrival must not cost the live seats a whole prompt: its prefill is spread over ticks, one window each,
+    /// and every one of those ticks still steps (and emits for) the seats that were already running.
+    #[test]
+    fn an_arrival_is_prefilled_in_windows_so_live_seats_keep_stepping() {
+        const WINDOW: usize = 128;
+        const PROMPT: usize = 1000;
+
+        let log = Rc::new(RefCell::new(Log { admit_allows: true, ..Default::default() }));
+        let backend = SeatBackend::new(ScriptedEngine::new(VOCAB, log.clone()), 4, 7);
+        let mut driver = SeatDriver::new(backend).with_prefill_window(WINDOW);
+        for (i, _) in (0..3).enumerate() {
+            driver.submit(req(&[1, 2, 3], 400, i as u64));
+        }
+        for _ in 0..3 {
+            driver.tick();
+            driver.drain_events();
+        }
+        assert_eq!(driver.live(), 3, "the seeds must all be live before the arrival is measured");
+
+        driver.submit(req(&vec![7u32; PROMPT], 8, 99));
+        let mut per_tick_prefill = Vec::new();
+        let mut admitted_on: Option<usize> = None;
+        for turn in 0..(PROMPT / WINDOW + 4) {
+            let live_before = driver.live();
+            let produced = driver.tick();
+            let events = driver.drain_events();
+            let prefilled = log.borrow().prefill_tokens.last().copied().unwrap_or(0);
+            per_tick_prefill.push(prefilled);
+            if events.iter().any(|e| matches!(e, SeatEvent::Admitted { tag: 99, .. })) && admitted_on.is_none() {
+                admitted_on = Some(turn);
+            }
+            if admitted_on.is_none() {
+                assert!(
+                    per_tick_prefill.iter().all(|&n| n <= WINDOW),
+                    "a tick prefilled {prefilled} tokens for a {WINDOW}-token window: {per_tick_prefill:?}"
+                );
+                assert_eq!(
+                    produced, live_before,
+                    "turn {turn}: the live seats must step in the same tick that carries a prefill window"
+                );
+            }
+        }
+
+        let admitted_on = admitted_on.expect("the arrival was never admitted");
+        let windows = PROMPT.div_ceil(WINDOW);
+        assert_eq!(
+            admitted_on,
+            windows - 1,
+            "a {PROMPT}-token prompt must take {windows} ticks of {WINDOW}-token windows, admitted on {admitted_on}: {per_tick_prefill:?}"
+        );
+        assert!(
+            per_tick_prefill[..=admitted_on].iter().all(|&n| n <= WINDOW),
+            "no tick may prefill more than one window: {per_tick_prefill:?}"
+        );
+    }
+
     fn a_wave_of_seats_is_prefilled_in_one_call() {
         let (mut d, log) = driver(3);
         for tag in 0..3u64 {
