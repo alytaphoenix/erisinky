@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use crate::seats::{Sampling, SeatBackend, SeatEngine, SeatId};
+use crate::seats::{Admission, Sampling, SeatBackend, SeatEngine, SeatId};
 
 /// One request waiting for a seat.
 #[derive(Debug, Clone, PartialEq)]
@@ -84,27 +84,59 @@ impl<E: SeatEngine> SeatDriver<E> {
     pub fn tick(&mut self) -> usize {
         let mut out: Vec<SeatEvent> = Vec::new();
 
-        // 1. Admission, in queue order, one per free seat. A full arena leaves the queue alone (backpressure,
-        //    nothing is lost); a request the engine cannot hold is reported and dropped, never retried.
+        // 1. Admission, in queue order, as ONE wave per free-seat budget. A full arena leaves the queue alone
+        //    (backpressure, nothing is lost); a request the engine cannot hold is reported and dropped, never
+        //    retried. When a wave member is refused, the seats it did not take are offered to the next queued
+        //    requests in a further wave, so a refusal never stalls the queue behind it — the same progress the
+        //    old per-seat admit loop made.
         let admit_start = Instant::now();
-        while !self.queue.is_empty() {
-            if self.backend.seats().count() >= self.capacity {
+        loop {
+            let live_before = self.backend.seats().count();
+            let free = self.capacity.saturating_sub(live_before);
+            if free == 0 || self.queue.is_empty() {
                 break;
             }
-            let req = self.queue.pop_front().expect("the queue is not empty");
-            let id = SeatId(self.next_id);
-            self.next_id += 1;
-            if self.backend.open_with(id, &req.prompt, req.max_new, req.sampling, req.stop) {
-                self.tags.insert(id.0, req.tag);
-                out.push(SeatEvent::Admitted { id, tag: req.tag });
-            } else {
-                let live = self.backend.seats().count();
-                let reason = if live >= self.capacity {
-                    RefusalReason::AtCapacity { live, capacity: self.capacity }
-                } else {
-                    RefusalReason::CannotHold { live }
-                };
-                out.push(SeatEvent::Refused { tag: req.tag, reason });
+            let wave_len = free.min(self.queue.len());
+            let requests: Vec<SeatRequest> = self.queue.drain(..wave_len).collect();
+            // Ids are handed out positionally over the wave, exactly as the per-seat loop did; the wave is sent
+            // through as one call, and only the `Opened` entries actually become live seats.
+            let ids: Vec<SeatId> = (0..wave_len).map(|i| SeatId(self.next_id + i as u32)).collect();
+            self.next_id += wave_len as u32;
+            let wave: Vec<(SeatId, &[u32], usize)> = ids
+                .iter()
+                .copied()
+                .zip(requests.iter())
+                .map(|(id, req)| (id, req.prompt.as_slice(), req.max_new))
+                .collect();
+            let admissions = self.backend.open_wave(&wave);
+            drop(wave);
+
+            let mut admitted = 0usize;
+            let mut refused = 0usize;
+            for ((id, req), admission) in ids.into_iter().zip(requests.iter()).zip(admissions) {
+                match admission {
+                    Admission::Opened(_) => {
+                        self.backend.retune(id, req.sampling, req.stop);
+                        self.tags.insert(id.0, req.tag);
+                        out.push(SeatEvent::Admitted { id, tag: req.tag });
+                        admitted += 1;
+                    }
+                    Admission::CannotHold | Admission::OverContext => {
+                        refused += 1;
+                        // Report the live count as the sequential loop would have seen it: seats admitted
+                        // earlier in this tick count, later ones do not.
+                        let live = live_before + admitted;
+                        let reason = if live >= self.capacity {
+                            RefusalReason::AtCapacity { live, capacity: self.capacity }
+                        } else {
+                            RefusalReason::CannotHold { live }
+                        };
+                        out.push(SeatEvent::Refused { tag: req.tag, reason });
+                    }
+                }
+            }
+            if refused == 0 {
+                break;
             }
         }
         self.prefill += admit_start.elapsed();
@@ -264,6 +296,9 @@ mod tests {
         admits: usize,
         steps: usize,
         retires: Vec<SeatId>,
+        /// How many `admit_wave` calls reached the engine, and how many seats each carried.
+        waves: usize,
+        wave_sizes: Vec<usize>,
     }
 
     /// Scripted `SeatEngine`: the token a seat produces is a pure function of its own id and how many steps IT has
@@ -273,13 +308,20 @@ mod tests {
     struct ScriptedEngine {
         vocab: usize,
         page_cost: (usize, usize),
+        /// Longest prompt this engine claims it can prefill (`prompt_fits`).
+        max_prompt: usize,
         log: Rc<RefCell<Log>>,
         taken: BTreeMap<u32, usize>,
     }
 
     impl ScriptedEngine {
         fn new(vocab: usize, log: Rc<RefCell<Log>>) -> Self {
-            Self { vocab, page_cost: (1, 1), log, taken: BTreeMap::new() }
+            Self { vocab, page_cost: (1, 1), max_prompt: usize::MAX, log, taken: BTreeMap::new() }
+        }
+
+        fn with_max_prompt(mut self, max_prompt: usize) -> Self {
+            self.max_prompt = max_prompt;
+            self
         }
 
         /// What seat `id` produces on its `n`-th own step.
@@ -297,8 +339,8 @@ mod tests {
             self.page_cost
         }
 
-        fn prompt_fits(&self, _prompt_len: usize) -> bool {
-            true
+        fn prompt_fits(&self, prompt_len: usize) -> bool {
+            prompt_len <= self.max_prompt
         }
 
         fn kv_bytes(&self) -> usize {
@@ -311,6 +353,26 @@ mod tests {
             let allows = log.admit_allows;
             drop(log);
             if allows { Some(0) } else { None }
+        }
+
+        /// Records every wave it sees, then admits each entry one by one so the existing per-admission
+        /// asserts keep their exact meaning.
+        fn admit_wave(&mut self, wave: &[(SeatId, &[u32], usize)]) -> Vec<Admission> {
+            let mut log = self.log.borrow_mut();
+            log.waves += 1;
+            log.wave_sizes.push(wave.len());
+            drop(log);
+            wave.iter()
+                .map(|&(id, prompt, max_new)| {
+                    if !self.prompt_fits(prompt.len()) {
+                        return Admission::CannotHold;
+                    }
+                    match self.admit(id, prompt, max_new, 0) {
+                        Some(cs_slot) => Admission::Opened(cs_slot),
+                        None => Admission::CannotHold,
+                    }
+                })
+                .collect()
         }
 
         fn step_logits(&mut self, live: &mut [SeatId]) -> Vec<Vec<f32>> {
@@ -492,6 +554,76 @@ mod tests {
         assert_eq!(d.tick(), 0);
         assert_eq!(log.borrow().steps, 0, "an idle tick must not call the engine");
         assert!(d.drain_events().is_empty());
+    }
+
+    #[test]
+    fn a_wave_of_seats_is_prefilled_in_one_call() {
+        let (mut d, log) = driver(3);
+        for tag in 0..3u64 {
+            d.submit(req(&[1], 2, tag));
+        }
+
+        d.tick();
+
+        assert_eq!(log.borrow().waves, 1, "three queued seats must reach the engine as ONE wave");
+        assert_eq!(log.borrow().wave_sizes, vec![3], "the single wave must carry all three seats");
+        assert_eq!(d.live(), 3, "every seat in the wave must be admitted");
+        let admitted: Vec<u64> = d
+            .drain_events()
+            .iter()
+            .filter_map(|e| match e {
+                SeatEvent::Admitted { tag, .. } => Some(*tag),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(admitted, vec![0, 1, 2], "all three must be admitted, in queue order");
+    }
+
+    #[test]
+    fn an_over_context_prompt_in_a_wave_is_refused_without_sinking_the_wave() {
+        const CTX: usize = 3;
+        let log = Rc::new(RefCell::new(Log { admit_allows: true, ..Log::default() }));
+        let engine = ScriptedEngine::new(VOCAB, Rc::clone(&log)).with_max_prompt(CTX);
+        let mut d = SeatDriver::new(SeatBackend::new(engine, 3, 0x5EED));
+
+        d.submit(req(&[1], 2, 10));
+        d.submit(req(&[1, 2, 3, 4], 2, 11)); // over context: must not take the wave down with it
+        d.submit(req(&[5], 2, 12));
+        d.tick();
+
+        let events = d.drain_events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, SeatEvent::Admitted { .. } | SeatEvent::Refused { .. }))
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![
+                SeatEvent::Admitted { id: SeatId(0), tag: 10 },
+                SeatEvent::Refused { tag: 11, reason: RefusalReason::CannotHold { live: 1 } },
+                SeatEvent::Admitted { id: SeatId(2), tag: 12 },
+            ],
+            "the middle refusal must not sink the seats around it"
+        );
+        assert_eq!(d.live(), 2, "the two fitting seats are live, the over-context one is not");
+
+        // Control: the same two fitting requests, submitted without the over-context one.
+        let log = Rc::new(RefCell::new(Log { admit_allows: true, ..Log::default() }));
+        let engine = ScriptedEngine::new(VOCAB, Rc::clone(&log)).with_max_prompt(CTX);
+        let mut control = SeatDriver::new(SeatBackend::new(engine, 3, 0x5EED));
+        control.submit(req(&[1], 2, 10));
+        control.submit(req(&[5], 2, 12));
+        control.tick();
+        assert_eq!(d.live(), control.live(), "a refused wave member must leave the same live set as not submitting it");
+
+        let rest = d.run_until_quiet(8);
+        let finished: Vec<&SeatEvent> = rest.iter().filter(|e| matches!(e, SeatEvent::Finished { .. })).collect();
+        assert_eq!(finished.len(), 2, "both fitting seats must finish: {rest:?}");
+        for e in finished {
+            if let SeatEvent::Finished { produced, .. } = e {
+                assert_eq!(produced.len(), 2, "each survivor must emit its whole budget");
+            }
+        }
     }
 
     #[test]

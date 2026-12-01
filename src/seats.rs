@@ -11,6 +11,17 @@ use crate::batch::{BatchEngine, PagedKvPool, SeqSlot, KV_BLK, SWA_RING_BLKS};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SeatId(pub u32);
 
+/// One admission attempt, resolved against a snapshot of the pool taken before the wave started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    /// The seat was admitted and owns this CS slot.
+    Opened(u32),
+    /// The engine cannot hold this seat right now (pages, arena, or a duplicate id).
+    CannotHold,
+    /// The prompt is empty or not strictly shorter than the engine's context, so it cannot be pre-filled at all.
+    OverContext,
+}
+
 /// Step boundary of the backing engine: hand it the seats that are live, get back their step results.
 pub trait Backend {
     /// Reserve whatever the backing engine needs to hold this seat. `false` = it cannot.
@@ -124,6 +135,25 @@ pub trait SeatEngine {
     fn kv_bytes(&self) -> usize;
     /// Admit one seat as an independent sequence. `None` = the engine cannot hold it.
     fn admit(&mut self, id: SeatId, prompt: &[u32], max_new: usize, seed: u64) -> Option<u32>;
+    /// Admit a whole wave of seats in one pass, resolved against ONE snapshot of the pool.
+    ///
+    /// The default keeps every existing implementor working exactly as before: it loops `prompt_fits` + `admit`
+    /// per entry. Admission decisions are seed-independent (the per-seat sampling seed is owned by
+    /// `SeatBackend` and installed with the `SeatRun`), so the loop uses the same per-seat seed derivation as a
+    /// single admit would.
+    fn admit_wave(&mut self, wave: &[(SeatId, &[u32], usize)]) -> Vec<Admission> {
+        wave.iter()
+            .map(|&(id, prompt, max_new)| {
+                if !self.prompt_fits(prompt.len()) {
+                    return Admission::CannotHold;
+                }
+                match self.admit(id, prompt, max_new, seat_seed(0, id)) {
+                    Some(cs_slot) => Admission::Opened(cs_slot),
+                    None => Admission::CannotHold,
+                }
+            })
+            .collect()
+    }
     /// One decode step over the live seats, in `live` order; returns logits per seat in the same order.
     fn step_logits(&mut self, live: &mut [SeatId]) -> Vec<Vec<f32>>;
     /// Return a seat's CS slot and KV pages.
@@ -215,6 +245,67 @@ impl<'a> SeatEngine for RealSeatEngine<'a> {
         self.last.insert(id.0, slot.next_tok);
         self.slots.insert(id.0, slot);
         Some(cs_slot)
+    }
+
+    /// One packed prefill for the whole wave, after resolving every entry against one pool snapshot.
+    ///
+    /// `admit` prefills one prompt per call, and at 4/8/16 seats that keeps prefill throughput flat. The batch
+    /// engine already reserves every prompt's KV pages upfront and packs the short prompts into shared chunks, so
+    /// a wave is ONE `prefill_packed` call: the same `slots`, `last` and `max_batch` state N sequential admits
+    /// would have produced, without the per-seat dispatch.
+    fn admit_wave(&mut self, wave: &[(SeatId, &[u32], usize)]) -> Vec<Admission> {
+        let mut out = vec![Admission::CannotHold; wave.len()];
+        let (free_swa, free_full, budget) = self.free_pages();
+        let (swa_page, full_page) = self.page_bytes();
+        let budget_bytes = budget.saturating_sub(self.batch.pool.bytes());
+        let (mut need_swa, mut need_full) = (0usize, 0usize);
+        let mut fitted: Vec<usize> = Vec::with_capacity(wave.len());
+        for (i, &(id, prompt, _max_new)) in wave.iter().enumerate() {
+            if self.slots.contains_key(&id.0) {
+                continue; // a duplicate live id is a CannotHold, never a second prefill
+            }
+            // `prefill_packed` asserts `!toks.is_empty() && toks.len() < max_ctx`: resolve it here so the
+            // assertion is unreachable through the wave port too.
+            if prompt.is_empty() || prompt.len() >= self.batch.max_ctx {
+                out[i] = Admission::OverContext;
+                continue;
+            }
+            // One CS slot per live sequence: a wave can never exceed `max_batch` laterally either.
+            if self.slots.len() + fitted.len() >= self.batch.max_batch {
+                continue;
+            }
+            let pf = prompt.len().div_ceil(KV_BLK);
+            let next_swa = need_swa + pf.min(SWA_RING_BLKS);
+            let next_full = need_full + pf;
+            let grow_bytes = next_swa.saturating_sub(free_swa) * swa_page
+                + next_full.saturating_sub(free_full) * full_page;
+            if grow_bytes > budget_bytes {
+                continue;
+            }
+            need_swa = next_swa;
+            need_full = next_full;
+            fitted.push(i);
+        }
+        if fitted.is_empty() {
+            return out;
+        }
+        let prompts: Vec<(usize, &[u32], usize)> = fitted
+            .iter()
+            .map(|&i| {
+                let (id, prompt, max_new) = wave[i];
+                (id.0 as usize, prompt, max_new)
+            })
+            .collect();
+        let (slots, _, _) = self.batch.prefill_packed(&prompts, None);
+        debug_assert_eq!(slots.len(), fitted.len(), "one pre-filled slot per fitted prompt");
+        for (&i, slot) in fitted.iter().zip(slots) {
+            let id = wave[i].0;
+            let cs_slot = slot.cs_slot;
+            self.last.insert(id.0, slot.next_tok);
+            self.slots.insert(id.0, slot);
+            out[i] = Admission::Opened(cs_slot);
+        }
+        out
     }
 
     fn step_logits(&mut self, live: &mut [SeatId]) -> Vec<Vec<f32>> {
@@ -356,6 +447,84 @@ impl<E: SeatEngine> SeatBackend<E> {
             },
         );
         true
+    }
+
+    /// Admits a whole wave in ONE engine call, returning one `Admission` per entry in wave order.
+    ///
+    /// Applies the same pre-checks `open_with` applies per seat (arena capacity, `prompt_fits`, the seat's decode
+    /// pages) against a snapshot taken before the wave ran, and deducts each accepted seat's pages from that
+    /// snapshot so the wave can never promise more than N sequential `open_with` calls would have delivered.
+    /// Entries that fail a pre-check come back `CannotHold` and are never handed to the engine, so the engine only
+    /// ever sees prompts it can actually prefill.
+    pub fn open_wave(&mut self, wave: &[(SeatId, &[u32], usize)]) -> Vec<Admission> {
+        let mut out = vec![Admission::CannotHold; wave.len()];
+        if wave.is_empty() {
+            return out;
+        }
+        let mut room = self.capacity.saturating_sub(self.seats.len());
+        let (mut free_swa, mut free_full, _budget_bytes) = self.engine.free_pages();
+        let mut accepted: Vec<usize> = Vec::with_capacity(wave.len());
+        for (i, &(id, prompt, max_new)) in wave.iter().enumerate() {
+            if room == 0 || self.seats.contains_key(&(id.0 as usize)) {
+                continue;
+            }
+            // Over-context prompts are refused here, exactly as `open_with` refuses them: `admit` is where
+            // `prefill_packed`'s context assertion lives, so the engine must never be asked about them.
+            if !self.engine.prompt_fits(prompt.len()) {
+                continue;
+            }
+            let (need_swa, need_full) = self.engine.seat_page_cost(max_new);
+            if need_swa > free_swa || need_full > free_full {
+                continue;
+            }
+            free_swa -= need_swa;
+            free_full -= need_full;
+            room -= 1;
+            accepted.push(i);
+        }
+        if accepted.is_empty() {
+            return out;
+        }
+        let admitted: Vec<(SeatId, &[u32], usize)> = accepted.iter().map(|&i| wave[i]).collect();
+        let admissions = self.engine.admit_wave(&admitted);
+        for (&i, admission) in accepted.iter().zip(admissions) {
+            let Admission::Opened(cs_slot) = admission else {
+                out[i] = admission;
+                continue;
+            };
+            let (id, _prompt, max_new) = wave[i];
+            let seed = seat_seed(self.seed, id);
+            let sampler =
+                crate::sampler::Sampler::new(DEFAULT_SAMPLING.temp, DEFAULT_SAMPLING.top_k, DEFAULT_SAMPLING.top_p, DEFAULT_SAMPLING.softcap, seed);
+            self.seats.insert(
+                id.0 as usize,
+                SeatRun {
+                    id,
+                    max_new,
+                    produced: Vec::with_capacity(max_new.min(64)),
+                    finished: false,
+                    stop: NO_STOP,
+                    sampler,
+                    cs_slot,
+                },
+            );
+            out[i] = Admission::Opened(cs_slot);
+        }
+        out
+    }
+
+    /// Applies a request's own sampling and stop token to a seat admitted by `open_wave`.
+    ///
+    /// The wave port is deliberately payload-free (one packed prefill cares only about ids, prompts and budgets),
+    /// so the driver hands each opened seat its request-level sampling here. The sampler is rebuilt from the same
+    /// per-seat seed `open_with` would have used, so a wave-admitted seat's stream is identical to one admitted
+    /// one at a time.
+    pub fn retune(&mut self, id: SeatId, sampling: Sampling, stop: u32) {
+        let seed = seat_seed(self.seed, id);
+        if let Some(run) = self.seats.get_mut(&(id.0 as usize)) {
+            run.sampler = crate::sampler::Sampler::new(sampling.temp, sampling.top_k, sampling.top_p, sampling.softcap, seed);
+            run.stop = stop;
+        }
     }
 
     /// Bytes the engine's KV pool currently commits (see `SeatEngine::kv_bytes`): the memory evidence a test reads.
@@ -857,6 +1026,31 @@ mod tests {
             backend.kv_bytes(),
             before,
             "a second close must not subtract the seat's pages twice"
+        );
+    }
+
+    #[test]
+    fn a_wave_that_exceeds_capacity_admits_only_what_fits() {
+        let prompt = [1u32, 2, 3];
+        let mut backend = SeatBackend::new(FakeSeatEngine::default(), 2, 1);
+        let wave = [
+            (SeatId(0), &prompt[..], 8),
+            (SeatId(1), &prompt[..], 8),
+            (SeatId(2), &prompt[..], 8),
+        ];
+
+        let admissions = backend.open_wave(&wave);
+
+        assert_eq!(
+            admissions,
+            vec![Admission::Opened(0), Admission::Opened(0), Admission::CannotHold],
+            "capacity 2 must admit the first two wave members and refuse the third"
+        );
+        assert_eq!(backend.seats().count(), 2, "only the admissible part of the wave may be live");
+        assert_eq!(backend.engine.admits, 2, "the refused member must never reach the engine");
+        assert!(
+            backend.seats().all(|run| run.id != SeatId(2)),
+            "no seat id may be issued to the member the capacity refused"
         );
     }
 }
