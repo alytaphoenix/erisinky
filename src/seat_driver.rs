@@ -63,6 +63,8 @@ pub struct SeatDriver<E: SeatEngine> {
     prefill: Duration,
     /// Wall time spent inside the one `run_step` call per non-empty `tick` (decode).
     decode: Duration,
+    /// Decode seat-seconds: step wall time weighted by the number of seats decoding in each step.
+    seat_decode: Duration,
     /// Tokens emitted by this driver so far, across every seat.
     emitted: u64,
     /// Most prompt tokens one tick may prefill for a single seat.
@@ -89,6 +91,7 @@ impl<E: SeatEngine> SeatDriver<E> {
             next_id: 0,
             prefill: Duration::ZERO,
             decode: Duration::ZERO,
+            seat_decode: Duration::ZERO,
             emitted: 0,
             prefill_window: DEFAULT_PREFILL_WINDOW,
             opening: Vec::new(),
@@ -112,6 +115,7 @@ impl<E: SeatEngine> SeatDriver<E> {
     pub fn tick(&mut self) -> usize {
         let mut out: Vec<SeatEvent> = Vec::new();
 
+        let mut admitted_this_tick = 0usize;
         let admit_start = Instant::now();
         // 1a. Start prefilling queued requests, up to the free-seat budget. Nothing becomes live here: a request
         //     holds a seat from the moment it starts prefilling, and is admitted on the tick that finishes it.
@@ -128,6 +132,7 @@ impl<E: SeatEngine> SeatDriver<E> {
                 stop: req.stop,
             });
         }
+        let attempted = !self.opening.is_empty();
 
         // 1b. Advance each opening by at most one window of prefill. A tick therefore never waits for a whole long
         //     prompt: it waits for one window, and the live seats still step in this same tick. A backend without
@@ -145,6 +150,7 @@ impl<E: SeatEngine> SeatDriver<E> {
                     self.backend.retune(id, opened.sampling, opened.stop);
                     self.tags.insert(id.0, opened.tag);
                     out.push(SeatEvent::Admitted { id, tag: opened.tag });
+                    admitted_this_tick += 1;
                 }
                 Some(Admission::CannotHold | Admission::OverContext) => {
                     let refused = self.opening.remove(i);
@@ -159,16 +165,22 @@ impl<E: SeatEngine> SeatDriver<E> {
                 }
             }
         }
-        self.prefill += admit_start.elapsed();
+        if attempted {
+            self.prefill += admit_start.elapsed();
+        }
 
-        // 2. Exactly one batched step per tick, over every live seat. A seat admitted above steps here too: its
-        //    prefill already ran inside `open_with`, so its first decode step is due now.
+        // 2. Exactly one batched step per tick, over every live seat. A seat admitted above emits its pending
+        //    prefill token here without a decode call; its first decode step is due on the NEXT tick.
         let mut live: Vec<SeatId> = self.backend.seats().map(|run| run.id).collect();
         let mut produced = 0usize;
         if !live.is_empty() {
             let step_start = Instant::now();
             let results = self.backend.run_step(&mut live);
-            self.decode += step_start.elapsed();
+            let elapsed = step_start.elapsed();
+            self.decode += elapsed;
+            // Seats admitted this tick only emitted their prefill token: they contribute no decode seat-time.
+            let decoding = live.len() - admitted_this_tick;
+            self.seat_decode += elapsed * decoding as u32;
             for (id, tok) in results {
                 if let Some(tok) = tok {
                     out.push(SeatEvent::Token { id, tok, tag: self.tag_of(id) });
@@ -194,7 +206,7 @@ impl<E: SeatEngine> SeatDriver<E> {
     /// Ticks until nothing is live and nothing is queued (or `max_turns` is spent), then returns the events.
     pub fn run_until_quiet(&mut self, max_turns: usize) -> Vec<SeatEvent> {
         for _ in 0..max_turns {
-            if self.queue.is_empty() && self.opening.is_empty() && self.backend.seats().count() == 0 {
+            if self.is_quiet() {
                 break;
             }
             self.tick();
@@ -217,6 +229,11 @@ impl<E: SeatEngine> SeatDriver<E> {
         self.backend.seats().count()
     }
 
+    /// True when nothing is queued, prefilling, or live: the driver has no work remaining.
+    pub fn is_quiet(&self) -> bool {
+        self.queue.is_empty() && self.opening.is_empty() && self.backend.seats().count() == 0
+    }
+
     pub fn backend(&self) -> &SeatBackend<E> {
         &self.backend
     }
@@ -229,6 +246,11 @@ impl<E: SeatEngine> SeatDriver<E> {
     /// Wall time this driver has spent inside batched decode steps.
     pub fn decode_time(&self) -> Duration {
         self.decode
+    }
+
+    /// Decode seat-seconds: step wall time weighted by the number of seats decoding in each step.
+    pub fn seat_decode_time(&self) -> Duration {
+        self.seat_decode
     }
 
     /// Tokens this driver has emitted across every seat.
@@ -253,6 +275,8 @@ pub struct SeatStats {
     pub tokens: u64,
     pub prefill: Duration,
     pub decode: Duration,
+    /// Decode seat-seconds (see `SeatDriver::seat_decode_time`): the per-seat rate denominator.
+    pub seat_decode: Duration,
     pub prompt_tokens: usize,
     pub peak_kv_bytes: usize,
 }
@@ -260,11 +284,11 @@ pub struct SeatStats {
 impl SeatStats {
     /// Decode tokens per second per finished seat. `0.0` (never `inf`/`NaN`) when there is nothing to divide by.
     pub fn per_seat_tokens_per_sec(&self) -> f64 {
-        let secs = self.decode.as_secs_f64();
+        let secs = self.seat_decode.as_secs_f64();
         if secs <= 0.0 || self.seats_finished == 0 {
             return 0.0;
         }
-        let rate = self.tokens as f64 / secs / self.seats_finished as f64;
+        let rate = self.tokens as f64 / secs;
         if rate.is_finite() { rate } else { 0.0 }
     }
 
@@ -310,7 +334,7 @@ impl SeatStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::seats::NO_STOP;
+    use crate::seats::{request_page_cost, SeatAdmission, DEFAULT_SAMPLING, NO_STOP};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -334,18 +358,19 @@ mod tests {
     #[derive(Debug)]
     struct ScriptedEngine {
         vocab: usize,
-        page_cost: (usize, usize),
-        /// Longest prompt this engine claims it can prefill (`prompt_fits`).
+        /// Longest prompt this engine claims it can prefill (`request_fits`).
         max_prompt: usize,
         log: Rc<RefCell<Log>>,
         taken: BTreeMap<u32, usize>,
+        /// Last token fed to each seat: the decode assert checks it against the seat's own emitted stream.
+        fed: BTreeMap<u32, u32>,
         /// Tokens already prefilled per seat that is mid-prefill.
         prefilled: BTreeMap<u32, usize>,
     }
 
     impl ScriptedEngine {
         fn new(vocab: usize, log: Rc<RefCell<Log>>) -> Self {
-            Self { vocab, page_cost: (1, 1), max_prompt: usize::MAX, log, taken: BTreeMap::new(), prefilled: BTreeMap::new() }
+            Self { vocab, max_prompt: usize::MAX, log, taken: BTreeMap::new(), fed: BTreeMap::new(), prefilled: BTreeMap::new() }
         }
 
         fn with_max_prompt(mut self, max_prompt: usize) -> Self {
@@ -364,28 +389,33 @@ mod tests {
             (usize::MAX, usize::MAX, usize::MAX)
         }
 
-        fn seat_page_cost(&self, _max_new: usize) -> (usize, usize) {
-            self.page_cost
-        }
-
-        fn prompt_fits(&self, prompt_len: usize) -> bool {
-            prompt_len <= self.max_prompt
+        fn request_fits(&self, prompt_len: usize, max_new: usize) -> bool {
+            prompt_len <= self.max_prompt && request_page_cost(prompt_len, max_new, usize::MAX).is_some()
         }
 
         fn kv_bytes(&self) -> usize {
             0
         }
 
-        fn admit(&mut self, _id: SeatId, _prompt: &[u32], _max_new: usize, _seed: u64) -> Option<u32> {
+        fn admit(&mut self, id: SeatId, _prompt: &[u32], _max_new: usize, _sampling: Sampling, _seed: u64) -> Option<SeatAdmission> {
             let mut log = self.log.borrow_mut();
             log.admits += 1;
             let allows = log.admit_allows;
             drop(log);
-            if allows { Some(0) } else { None }
+            if !allows {
+                return None;
+            }
+            let first_token = self.scripted(id, 0);
+            self.fed.insert(id.0, first_token);
+            self.taken.insert(id.0, 0);
+            Some(SeatAdmission { cs_slot: 0, first_token })
         }
 
-        /// Records every wave it sees, then admits each entry one by one so the existing per-admission
-        /// asserts keep their exact meaning.
+        fn set_next_token(&mut self, id: SeatId, tok: u32) {
+            self.fed.insert(id.0, tok);
+        }
+
+        /// Records every wave it sees, then admits each entry one by one so the per-admission asserts keep meaning.
         fn admit_wave(&mut self, wave: &[(SeatId, &[u32], usize)]) -> Vec<Admission> {
             let mut log = self.log.borrow_mut();
             log.waves += 1;
@@ -393,11 +423,11 @@ mod tests {
             drop(log);
             wave.iter()
                 .map(|&(id, prompt, max_new)| {
-                    if !self.prompt_fits(prompt.len()) {
+                    if !self.request_fits(prompt.len(), max_new) {
                         return Admission::CannotHold;
                     }
-                    match self.admit(id, prompt, max_new, 0) {
-                        Some(cs_slot) => Admission::Opened(cs_slot),
+                    match self.admit(id, prompt, max_new, DEFAULT_SAMPLING, 0) {
+                        Some(adm) => Admission::Opened(adm),
                         None => Admission::CannotHold,
                     }
                 })
@@ -406,6 +436,9 @@ mod tests {
 
         /// Prefills `budget` tokens at a time, recording each call so a test can see the window the driver used.
         fn open_chunk(&mut self, id: SeatId, prompt: &[u32], max_new: usize, budget: usize) -> Option<Admission> {
+            if !self.request_fits(prompt.len(), max_new) {
+                return Some(Admission::CannotHold);
+            }
             let done = self.prefilled.entry(id.0).or_insert(0);
             let n = (prompt.len() - *done).min(budget.max(1));
             *done += n;
@@ -414,8 +447,8 @@ mod tests {
                 return None;
             }
             self.prefilled.remove(&id.0);
-            match self.admit(id, prompt, max_new, 0) {
-                Some(cs_slot) => Some(Admission::Opened(cs_slot)),
+            match self.admit(id, prompt, max_new, DEFAULT_SAMPLING, 0) {
+                Some(adm) => Some(Admission::Opened(adm)),
                 None => Some(Admission::CannotHold),
             }
         }
@@ -425,7 +458,9 @@ mod tests {
             let mut rows = Vec::with_capacity(live.len());
             for id in live.iter().copied() {
                 let n = self.taken.get(&id.0).copied().unwrap_or(0);
-                let tok = self.scripted(id, n) as usize;
+                let fed = self.fed.get(&id.0).copied().expect("a decoding seat must have been admitted");
+                assert_eq!(fed, self.scripted(id, n), "seat {id:?} must be fed the last token it emitted");
+                let tok = self.scripted(id, n + 1) as usize;
                 let mut row = vec![0.0f32; self.vocab];
                 row[tok] = 1.0;
                 rows.push(row);
@@ -436,6 +471,9 @@ mod tests {
 
         fn retire(&mut self, id: SeatId) {
             self.log.borrow_mut().retires.push(id);
+            self.fed.remove(&id.0);
+            self.taken.remove(&id.0);
+            self.prefilled.remove(&id.0);
         }
     }
 
@@ -486,7 +524,8 @@ mod tests {
             Some(&SeatEvent::Admitted { id: SeatId(0), tag: 11 }),
             "admission is reported before any token from that seat"
         );
-        assert_eq!(tokens_of(&first, SeatId(0)).len(), 1, "the admission tick steps the new seat once");
+        assert_eq!(tokens_of(&first, SeatId(0)), vec![0], "the admission tick emits the pending prefill token");
+        assert_eq!(log.borrow().steps, 0, "the prefill token must not cost a decode call");
 
         let rest = d.run_until_quiet(8);
         assert_eq!(tokens_of(&rest, SeatId(0)).len(), 1, "the second token completes the 2-token budget");
@@ -507,7 +546,6 @@ mod tests {
         let a_before = tokens_of(&before, SeatId(0));
         assert_eq!(a_before.len(), 2, "two ticks against a live seat must yield two tokens");
 
-        // B arrives while A is mid-generation; it is seated by the next tick.
         d.submit(req(&[2], 6, 2));
         let after = d.run_until_quiet(16);
         let a_after = tokens_of(&after, SeatId(0));
@@ -515,12 +553,8 @@ mod tests {
         a_full.extend(a_after.iter().copied());
 
         assert_eq!(a_full.len(), 6, "A must finish its 6-token budget");
-        assert!(
-            a_full.starts_with(&a_before[..]),
-            "A's full stream must start with the tokens recorded before B's admission"
-        );
+        assert!(a_full.starts_with(&a_before[..]), "A's full stream must start with the tokens recorded before B");
 
-        // Oracle: the same request, alone on its own driver, must produce the same stream.
         let (mut solo, _log) = driver(1);
         solo.submit(req(&[1], 6, 1));
         let solo_stream = tokens_of(&solo.run_until_quiet(16), SeatId(0));
@@ -536,8 +570,12 @@ mod tests {
         }
         let produced = d.tick();
         assert_eq!(d.live(), 3, "three seats and three free slots admits all three");
+        assert_eq!(produced, 3, "the admission tick emits three prefill tokens");
+        assert_eq!(log.borrow().steps, 0, "prefill tokens must not cost a decode call");
+
+        let produced = d.tick();
+        assert_eq!(produced, 3, "each of three live seats emits one decode token");
         assert_eq!(log.borrow().steps, 1, "one tick = one batched step, whatever the live count");
-        assert_eq!(produced, 3, "each of three live seats emits one token");
     }
 
     #[test]
@@ -548,7 +586,6 @@ mod tests {
         assert_eq!(d.live(), 0);
 
         let events = d.run_until_quiet(16);
-
         assert!(
             !events.iter().any(|e| matches!(e, SeatEvent::Refused { .. })),
             "a held request must queue behind a live seat, not be refused: {events:?}"
@@ -572,7 +609,6 @@ mod tests {
     #[test]
     fn a_request_is_refused_with_a_reason_when_the_backend_cannot_hold_it() {
         let (mut d, log) = driver(2);
-        // The engine refuses every admission, even though the arena has free seats.
         log.borrow_mut().admit_allows = false;
         d.submit(req(&[1], 2, 7));
 
@@ -586,7 +622,6 @@ mod tests {
         assert_eq!(d.live(), 0, "a refused seat must not be left behind");
         assert_eq!(log.borrow().steps, 0, "no seat, no engine step");
 
-        // No retry: the request was dropped, not re-queued.
         d.tick();
         assert!(d.drain_events().is_empty(), "a refused request must not be retried on the next tick");
         assert_eq!(log.borrow().admits, 1, "the refused request must be attempted exactly once");
@@ -602,6 +637,60 @@ mod tests {
     }
 
     #[test]
+    fn the_first_token_event_equals_the_finished_streams_head() {
+        let (mut d, _log) = driver(2);
+        d.submit(req(&[1], 3, 1));
+        let events = d.run_until_quiet(16);
+        let toks = tokens_of(&events, SeatId(0));
+        let produced = match events.iter().find(|e| matches!(e, SeatEvent::Finished { id: SeatId(0), .. })) {
+            Some(SeatEvent::Finished { produced, .. }) => produced.clone(),
+            other => panic!("expected a Finished event for seat 0, got {other:?}"),
+        };
+        assert_eq!(toks, produced, "token events must carry exactly the finished stream");
+        assert_eq!(produced, script(0, 3));
+        assert_eq!(toks.first(), produced.first(), "the first token event is the stream's head");
+    }
+
+    #[test]
+    fn a_zero_budget_request_completes_without_a_decode_call() {
+        let (mut d, log) = driver(2);
+        d.submit(req(&[1], 0, 5));
+        let events = d.run_until_quiet(8);
+        assert_eq!(log.borrow().steps, 0, "a zero-budget request must never reach a decode step");
+        assert!(events.contains(&SeatEvent::Admitted { id: SeatId(0), tag: 5 }));
+        assert!(
+            events.contains(&SeatEvent::Finished { id: SeatId(0), tag: 5, produced: vec![] }),
+            "a zero-budget request retires with an empty stream: {events:?}"
+        );
+        assert_eq!(tokens_of(&events, SeatId(0)).len(), 0);
+        assert!(d.is_quiet());
+    }
+
+    #[test]
+    fn a_one_token_request_retires_on_its_admission_tick() {
+        let (mut d, log) = driver(2);
+        d.submit(req(&[1], 1, 9));
+        let produced = d.tick();
+        assert_eq!(produced, 1, "the prefill token is the whole 1-token stream");
+        assert_eq!(log.borrow().steps, 0, "a 1-token request must not cost a decode call");
+        assert!(d.is_quiet(), "the seat retired in the same tick it was admitted");
+        let events = d.drain_events();
+        assert_eq!(tokens_of(&events, SeatId(0)), vec![0]);
+        assert!(events.contains(&SeatEvent::Finished { id: SeatId(0), tag: 9, produced: vec![0] }));
+    }
+
+    #[test]
+    fn is_quiet_tracks_queue_and_live_seats() {
+        let (mut d, _log) = driver(1);
+        assert!(d.is_quiet(), "a fresh driver has no work");
+        d.submit(req(&[1], 2, 1));
+        assert!(!d.is_quiet(), "a queued request is work remaining");
+        d.tick();
+        assert!(!d.is_quiet(), "a live seat is work remaining");
+        d.run_until_quiet(8);
+        assert!(d.is_quiet(), "a drained run is quiet");
+    }
+
     /// An arrival must not cost the live seats a whole prompt: its prefill is spread over ticks, one window each,
     /// and every one of those ticks still steps (and emits for) the seats that were already running.
     #[test]
@@ -612,7 +701,7 @@ mod tests {
         let log = Rc::new(RefCell::new(Log { admit_allows: true, ..Default::default() }));
         let backend = SeatBackend::new(ScriptedEngine::new(VOCAB, log.clone()), 4, 7);
         let mut driver = SeatDriver::new(backend).with_prefill_window(WINDOW);
-        for (i, _) in (0..3).enumerate() {
+        for i in 0..3 {
             driver.submit(req(&[1, 2, 3], 400, i as u64));
         }
         for _ in 0..3 {
@@ -658,37 +747,27 @@ mod tests {
         );
     }
 
+    #[test]
     fn a_wave_of_seats_is_prefilled_in_one_call() {
-        let (mut d, log) = driver(3);
-        for tag in 0..3u64 {
-            d.submit(req(&[1], 2, tag));
-        }
-
-        d.tick();
-
-        assert_eq!(log.borrow().waves, 1, "three queued seats must reach the engine as ONE wave");
+        let log = Rc::new(RefCell::new(Log { admit_allows: true, ..Log::default() }));
+        let mut backend = SeatBackend::new(ScriptedEngine::new(VOCAB, Rc::clone(&log)), 3, 0x5EED);
+        let wave = [(SeatId(0), &[1u32][..], 2usize), (SeatId(1), &[1][..], 2), (SeatId(2), &[1][..], 2)];
+        let admissions = backend.open_wave(&wave);
+        assert_eq!(log.borrow().waves, 1, "three seats must reach the engine as ONE wave");
         assert_eq!(log.borrow().wave_sizes, vec![3], "the single wave must carry all three seats");
-        assert_eq!(d.live(), 3, "every seat in the wave must be admitted");
-        let admitted: Vec<u64> = d
-            .drain_events()
-            .iter()
-            .filter_map(|e| match e {
-                SeatEvent::Admitted { tag, .. } => Some(*tag),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(admitted, vec![0, 1, 2], "all three must be admitted, in queue order");
+        assert!(admissions.iter().all(|a| matches!(a, Admission::Opened(_))), "every seat in the wave must be admitted");
+        assert_eq!(backend.seats().count(), 3, "every wave seat must be live");
     }
 
     #[test]
-    fn an_over_context_prompt_in_a_wave_is_refused_without_sinking_the_wave() {
+    fn an_over_context_prompt_is_refused_without_sinking_the_others() {
         const CTX: usize = 3;
         let log = Rc::new(RefCell::new(Log { admit_allows: true, ..Log::default() }));
         let engine = ScriptedEngine::new(VOCAB, Rc::clone(&log)).with_max_prompt(CTX);
         let mut d = SeatDriver::new(SeatBackend::new(engine, 3, 0x5EED));
 
         d.submit(req(&[1], 2, 10));
-        d.submit(req(&[1, 2, 3, 4], 2, 11)); // over context: must not take the wave down with it
+        d.submit(req(&[1, 2, 3, 4], 2, 11)); // over context: must not take the others down with it
         d.submit(req(&[5], 2, 12));
         d.tick();
 
@@ -708,14 +787,13 @@ mod tests {
         );
         assert_eq!(d.live(), 2, "the two fitting seats are live, the over-context one is not");
 
-        // Control: the same two fitting requests, submitted without the over-context one.
         let log = Rc::new(RefCell::new(Log { admit_allows: true, ..Log::default() }));
         let engine = ScriptedEngine::new(VOCAB, Rc::clone(&log)).with_max_prompt(CTX);
         let mut control = SeatDriver::new(SeatBackend::new(engine, 3, 0x5EED));
         control.submit(req(&[1], 2, 10));
         control.submit(req(&[5], 2, 12));
         control.tick();
-        assert_eq!(d.live(), control.live(), "a refused wave member must leave the same live set as not submitting it");
+        assert_eq!(d.live(), control.live(), "a refused member must leave the same live set as not submitting it");
 
         let rest = d.run_until_quiet(8);
         let finished: Vec<&SeatEvent> = rest.iter().filter(|e| matches!(e, SeatEvent::Finished { .. })).collect();
@@ -731,7 +809,7 @@ mod tests {
     fn stats_report_zero_rates_without_dividing_by_zero() {
         let empty = SeatStats::default();
         assert_eq!(empty.aggregate_tokens_per_sec(), 0.0, "no decode time and no tokens must be 0 tok/s");
-        assert_eq!(empty.per_seat_tokens_per_sec(), 0.0, "no finished seats must be 0 tok/s/seat");
+        assert_eq!(empty.per_seat_tokens_per_sec(), 0.0, "no seat-time must be 0 tok/s/seat");
         let line = empty.summary_line();
         assert!(!line.contains("inf"), "a zero run must not print an infinite rate: {line}");
         assert!(!line.contains("NaN"), "a zero run must not print a NaN rate: {line}");
@@ -744,12 +822,12 @@ mod tests {
             seats_finished: 4,
             tokens: 48,
             decode: Duration::from_millis(600),
+            seat_decode: Duration::from_millis(2400),
             ..SeatStats::default()
         };
         assert!((s.aggregate_tokens_per_sec() - 80.0).abs() < 0.01, "48 tok / 0.6 s = 80 tok/s, got {}", s.aggregate_tokens_per_sec());
-        assert!((s.per_seat_tokens_per_sec() - 20.0).abs() < 0.01, "80 tok/s over 4 seats = 20 tok/s/seat, got {}", s.per_seat_tokens_per_sec());
+        assert!((s.per_seat_tokens_per_sec() - 20.0).abs() < 0.01, "48 tok / 2.4 seat-s = 20 tok/s/seat, got {}", s.per_seat_tokens_per_sec());
 
-        // The summary line is the greppable contract: pin its exact shape.
         let full = SeatStats {
             seats_admitted: 4,
             seats_finished: 4,
@@ -757,12 +835,43 @@ mod tests {
             tokens: 48,
             prefill: Duration::from_millis(1200),
             decode: Duration::from_millis(567),
+            seat_decode: Duration::from_millis(4 * 567),
             prompt_tokens: 4800,
             peak_kv_bytes: 812 * 1048576,
         };
         assert_eq!(
             full.summary_line(),
             "seats=4 finished=4 refused=0 prompt_tokens=4800 new_tokens=48 prefill=1200ms (4000 tok/s) decode=567ms (84.7 tok/s, 21.2 tok/s/seat) peak_kv=812.0 MiB"
+        );
+    }
+
+    #[test]
+    fn per_seat_rate_uses_seat_seconds_not_finished_seats() {
+        let concurrent = SeatStats {
+            seats_admitted: 4,
+            seats_finished: 4,
+            tokens: 20,
+            decode: Duration::from_millis(500),
+            seat_decode: Duration::from_secs(2),
+            ..SeatStats::default()
+        };
+        let sequential = SeatStats {
+            seats_admitted: 2,
+            seats_finished: 2,
+            tokens: 20,
+            decode: Duration::from_secs(2),
+            seat_decode: Duration::from_secs(2),
+            ..SeatStats::default()
+        };
+        assert!(
+            (concurrent.per_seat_tokens_per_sec() - 10.0).abs() < 1e-9,
+            "20 tok / 2 seat-s = 10 tok/s/seat, got {}",
+            concurrent.per_seat_tokens_per_sec()
+        );
+        assert!(
+            (sequential.per_seat_tokens_per_sec() - 10.0).abs() < 1e-9,
+            "a sequential wave must score the same per-seat rate as a concurrent batch, got {}",
+            sequential.per_seat_tokens_per_sec()
         );
     }
 
@@ -774,15 +883,10 @@ mod tests {
         d.submit(req(&[2], max_new, 2));
         d.run_until_quiet(16);
 
-        // The fake's admit path allocates per-seat state and runs real function calls, so both buckets spend
-        // time; the assertions that matter are the token count and that the two buckets are separate.
         assert_eq!(d.tokens_emitted(), (2 * max_new) as u64, "two seats must emit their whole budgets");
         assert!(d.decode_time() > Duration::ZERO, "decode must accumulate the run_step time");
         assert!(d.prefill_time() > Duration::ZERO, "prefill must accumulate the admit-loop time");
-        assert!(
-            d.live() == 0,
-            "the run must drain so the recorded totals are the whole run: {} live",
-            d.live()
-        );
+        assert!(d.seat_decode_time() > Duration::ZERO, "seat-time must accumulate the decoding seats' share");
+        assert!(d.live() == 0, "the run must drain so the recorded totals are the whole run: {} live", d.live());
     }
 }
